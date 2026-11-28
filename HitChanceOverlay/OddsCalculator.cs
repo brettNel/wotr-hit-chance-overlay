@@ -338,11 +338,11 @@ internal static class OddsCalculator {
         }
         if (saveType != SavingThrowType.Unknown && abilityParams.DC > 0) {
             var save = RulePreview.SavingThrow(context, target, saveType, abilityParams.DC);
-            int passPercent = save.AutoPass ? 100 : SavePassPercent(save);
+            int passPercent = PassPercent(save, context, target, saveType, abilityParams.DC);
             int failPercent = 100 - passPercent;
             p.Add($"{failPercent}% to fail {saveType} save", ToneFor(failPercent));
             string note = save.Precise ? "" : " (situational bonuses not included)";
-            p.Add($"   DC {save.DC} vs {saveType} {FormatBonus(save.Bonus)}{D20Suffix(save.D20)}{note}", Tone.Dim);
+            p.Add($"   DC {save.DC} vs {saveType} {FormatBonus(save.Bonus)}{D20Suffix(save.D20)}{PersistentSuffix(save, context)}{note}", Tone.Dim);
             chances.Add(failPercent);
             checks.Add($"ST{failPercent}%");
 
@@ -359,19 +359,19 @@ internal static class OddsCalculator {
                 int dc = followUp.UseDCFromContextSavingThrow ? save.DC
                     : followUp.HasCustomDC ? followUp.CustomDC.Calculate(context) : abilityParams.DC;
                 var next = RulePreview.SavingThrow(context, target, followUp.Type, dc, firstRoll: false);
-                int nextPass = next.AutoPass ? 100 : SavePassPercent(next);
+                int nextPass = PassPercent(next, context, target, followUp.Type, dc);
                 int nextFail = 100 - nextPass;
                 bool isFollowUp = effects.FollowUpSaves.Contains(followUp);
                 if (effects.MustPassSaves.Contains(followUp)) {
                     // Failing would kill, but this target can't die: the effect it suffers comes from passing.
                     p.Add($"{nextPass}% to pass {followUp.Type} save (failing would kill, but it can't die)", ToneFor(nextPass));
-                    p.Add($"   DC {next.DC} vs {followUp.Type} {FormatBonus(next.Bonus)}", Tone.Dim);
+                    p.Add($"   DC {next.DC} vs {followUp.Type} {FormatBonus(next.Bonus)}{PersistentSuffix(next, context)}", Tone.Dim);
                     chances.Add(nextPass);
                     checks.Add($"ST{nextPass}%");
                     continue;
                 }
                 p.Add($"{nextFail}% to fail {followUp.Type} save ({(isFollowUp ? "after failing the first" : "another effect")})", ToneFor(nextFail));
-                p.Add($"   DC {next.DC} vs {followUp.Type} {FormatBonus(next.Bonus)}", Tone.Dim);
+                p.Add($"   DC {next.DC} vs {followUp.Type} {FormatBonus(next.Bonus)}{PersistentSuffix(next, context)}", Tone.Dim);
                 chances.Add(nextFail);
                 checks.Add($"ST{nextFail}%");
             }
@@ -610,10 +610,31 @@ internal static class OddsCalculator {
     // ---------- helpers ----------
 
     // Mirrors RuleSavingThrow.IsSuccessRoll (natural 1 fails, natural 20 passes), over the die as rerolls leave it.
-    private static int SavePassPercent(RulePreview.SaveNumbers save) {
+    private static double SavePassPercent(RulePreview.SaveNumbers save) {
         Func<int, int, bool> passes = (d, extra) => d == 20 || (d > 1 && d + save.Bonus + extra + save.SuccessBonus >= save.DC);
-        return save.D20 != null ? (int)Math.Round(save.D20.Percent(passes)) : D20Percent(d => passes(d, 0));
+        return save.D20 != null ? save.D20.Percent(passes) : D20Percent(d => passes(d, 0));
     }
+
+    /// <summary>
+    /// The chance to pass a spell's save, as ContextActionSavingThrow.RunAction rolls it: with Persistent Spell, a passed
+    /// save is rolled again and must be passed again (the second roll is a fresh save, after one-roll effects are used up).
+    /// </summary>
+    private static int PassPercent(RulePreview.SaveNumbers save, MechanicsContext context, UnitEntityData target, SavingThrowType type, int dc) {
+        if (save.AutoPass) {
+            return 100;
+        }
+        double pass = SavePassPercent(save);
+        if (IsPersistent(context)) {
+            var again = RulePreview.SavingThrow(context, target, type, dc, firstRoll: false);
+            pass *= again.AutoPass ? 1 : SavePassPercent(again) / 100;
+        }
+        return (int)Math.Round(pass);
+    }
+
+    private static bool IsPersistent(MechanicsContext context) => context != null && context.HasMetamagic(Metamagic.Persistent);
+
+    private static string PersistentSuffix(RulePreview.SaveNumbers save, MechanicsContext context) =>
+        !save.AutoPass && IsPersistent(context) ? ", must pass twice (Persistent Spell)" : "";
 
     private static string D20Suffix(D20Rerolls.Roll d20) => d20?.Note is string note ? ", " + note : "";
 

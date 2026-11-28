@@ -1,11 +1,16 @@
 using Kingmaker;
+using Kingmaker.Blueprints;
+using Kingmaker.Blueprints.Classes.Spells;
 using Kingmaker.Designers.Mechanics.Facts;
+using Kingmaker.EntitySystem;
 using Kingmaker.EntitySystem.Entities;
 using Kingmaker.EntitySystem.Stats;
 using Kingmaker.Enums;
 using Kingmaker.PubSubSystem;
 using Kingmaker.RuleSystem;
 using Kingmaker.RuleSystem.Rules;
+using Kingmaker.UnitLogic;
+using Kingmaker.UnitLogic.Mechanics;
 
 namespace HitChanceOverlay;
 
@@ -46,8 +51,16 @@ internal static class D20Rerolls {
     /// </summary>
     internal readonly record struct SaveBonus(int Value, ModifierDescriptor Descriptor, bool AnyStat, bool Conditional);
 
+    /// <summary>
+    /// A reroll made after the die has landed, by a handler told of the roll (IWasRoll: Azata Favorable Magic, Socothbenoth
+    /// aspect). RuleRollDice.Reroll(fact, takeBest) adds it to the reroll count and rolls one more die, keeping the lower of
+    /// the two when the count is now negative, the higher otherwise.
+    /// </summary>
+    internal readonly record struct AfterRoll(string Name, bool TakeBest);
+
     internal sealed class Roll {
         private readonly List<Source> m_Sources;
+        private readonly List<AfterRoll> m_After;
         private readonly bool m_OneIsMax;
         // How "only if failed / succeeded" judge the first die, when not by the final success test.
         private readonly Func<int, bool> m_ConditionPasses;
@@ -56,8 +69,9 @@ internal static class D20Rerolls {
         /// <summary>What the conditional save bonuses add to the save, with stacking (set by the save preview).</summary>
         public int ConditionalBonus { get; set; }
 
-        internal Roll(List<Source> sources, bool oneIsMax, List<SaveBonus> saveBonuses, Func<int, bool> conditionPasses) {
+        internal Roll(List<Source> sources, bool oneIsMax, List<SaveBonus> saveBonuses, Func<int, bool> conditionPasses, List<AfterRoll> after = null) {
             m_Sources = sources;
+            m_After = after ?? new List<AfterRoll>();
             m_OneIsMax = oneIsMax;
             m_ConditionPasses = conditionPasses;
             SaveBonuses = saveBonuses;
@@ -67,10 +81,10 @@ internal static class D20Rerolls {
         public string Note {
             get {
                 var changing = m_Sources.Where(s => s.Amount != 0 || s.Override.HasValue).ToList();
-                if (changing.Count == 0 && !m_OneIsMax) {
+                if (changing.Count == 0 && m_After.Count == 0 && !m_OneIsMax) {
                     return null;
                 }
-                string names = string.Join(", ", changing.Select(s => s.Name).Distinct());
+                string names = string.Join(", ", changing.Select(s => s.Name).Concat(m_After.Select(a => a.Name)).Distinct());
                 if (changing.Any(s => !s.Unconditional)) {
                     return $"may reroll ({names})";
                 }
@@ -78,9 +92,14 @@ internal static class D20Rerolls {
                 if (set != null) {
                     return $"roll set to {set.Override} ({set.Name})";
                 }
-                int net = changing.Sum(s => s.Amount);
+                int net = changing.Sum(s => s.Amount) + m_After.Sum(a => a.TakeBest ? 1 : -1);
+                if (m_After.Count > 0 && changing.Count > 0) {
+                    // Rerolls before and after the roll don't simply add up (each after-roll keeps the higher or lower of
+                    // two); just name them.
+                    return $"rerolled ({names})";
+                }
                 return net switch {
-                    _ when changing.Count == 0 => "natural 1 counts as 20",
+                    _ when changing.Count == 0 && m_After.Count == 0 => "natural 1 counts as 20",
                     0 => $"rerolls cancel out ({names})",
                     > 0 => $"rolled {(net == 1 ? "twice" : net + 1 + " times")}, best ({names})",
                     _ => $"rolled {(net == -1 ? "twice" : -net + 1 + " times")}, worst ({names})",
@@ -155,6 +174,22 @@ internal static class D20Rerolls {
                 }
                 dist = next;
             }
+            // Then the rerolls made once the die has landed (RuleRollDice.Reroll(fact, takeBest)).
+            int count = net;
+            foreach (var after in m_After) {
+                count += after.TakeBest ? 1 : -1;
+                var next = new double[21];
+                for (int m = 1; m <= 20; m++) {
+                    if (dist[m] == 0) {
+                        continue;
+                    }
+                    for (int d = 1; d <= 20; d++) {
+                        int v = d == 1 && m_OneIsMax ? 20 : d;
+                        next[count < 0 ? Math.Min(m, v) : Math.Max(m, v)] += dist[m] / 20;
+                    }
+                }
+                dist = next;
+            }
             double pass = 0;
             for (int m = 1; m <= 20; m++) {
                 if (dist[m] > 0 && success(m == 1 && m_OneIsMax ? 20 : m)) {
@@ -207,8 +242,45 @@ internal static class D20Rerolls {
         // ModifyD20 judges "failed" with the rule's own IsSuccessRoll while the die rolls. A save's StatValue is only set
         // after its roll, so at that moment only the bare die counts against the DC; ask the (never triggered) preview rule.
         Func<int, bool> conditionPasses = rule is RuleSavingThrow save ? d => save.IsSuccessRoll(d) : null;
-        return new Roll(sources, roller != null && OneIsMax(roller), bonuses, conditionPasses);
+        return new Roll(sources, roller != null && OneIsMax(roller), bonuses, conditionPasses, AfterRolls(rule));
     }
+
+    /// <summary>
+    /// The IWasRoll handlers that reroll once the die has landed, as their WasRoll / CheckReroll decide. Saves against a
+    /// caster's spells: Azata Favorable Magic (any ability) and the Socothbenoth aspect (any spell, or only spells with its
+    /// descriptors) keep the worse roll. The Azata's own spell resistance checks keep the better one.
+    /// </summary>
+    private static List<AfterRoll> AfterRolls(RulebookEvent rule) {
+        var after = new List<AfterRoll>();
+        try {
+            if (rule is RuleSavingThrow save && save.Reason?.Caster is { } caster) {
+                foreach (var (fact, component) in Components(caster)) {
+                    if (component is AzataFavorableMagic && save.Reason.Ability != null) {
+                        after.Add(new AfterRoll(fact.Name, TakeBest: false));
+                    } else if (component is DemonSocothbenothAspect aspect
+                               && (!aspect.UseSpellDescriptor || HasDescriptor(save.Reason.Context, aspect.SpellDescriptor))) {
+                        after.Add(new AfterRoll(fact.Name, TakeBest: false));
+                    }
+                }
+            } else if (rule is RuleSpellResistanceCheck && rule.Initiator is { } initiator) {
+                foreach (var (fact, component) in Components(initiator)) {
+                    if (component is AzataFavorableMagic) {
+                        after.Add(new AfterRoll(fact.Name, TakeBest: true));
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Overlay.LogOnce("Could not read after-roll rerolls: " + e.Message);
+        }
+        return after;
+    }
+
+    private static IEnumerable<(EntityFact Fact, BlueprintComponent Component)> Components(UnitEntityData unit) =>
+        unit.Facts.List.Where(f => f.Active).SelectMany(f => f.Blueprint.ComponentsArray.Select(c => (f, c)));
+
+    // Mirrors DemonSocothbenothAspect.CheckReroll: the spell's descriptor components against the aspect's.
+    private static bool HasDescriptor(MechanicsContext context, SpellDescriptorWrapper descriptor) =>
+        context?.AssociatedBlueprint?.ComponentsArray.OfType<SpellDescriptorComponent>().Any(c => c.Descriptor.HasAnyFlag(descriptor)) == true;
 
     /// <summary>
     /// Puts the unconditional or the conditional save bonuses on <paramref name="stat"/> as temporary modifiers of
