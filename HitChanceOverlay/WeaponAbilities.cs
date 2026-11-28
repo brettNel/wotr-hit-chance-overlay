@@ -63,7 +63,7 @@ internal static class WeaponAbilities {
         }
         var abilityContext = ability.CreateExecutionContext(new TargetWrapper(target));
         var context = abilityContext.CloneFor(chargeBuff, caster.Descriptor);
-        context.Recalculate();
+        DiceStats.Recalculate(context);
         int bonus = 0;
         foreach (var actions in chargeBuff.GetComponents<AddBuffActions>()) {
             bonus += Walk(actions.Activated, caster, context, weapon, 0);

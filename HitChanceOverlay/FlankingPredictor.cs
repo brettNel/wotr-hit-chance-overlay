@@ -2,8 +2,10 @@ using HarmonyLib;
 using Kingmaker;
 using Kingmaker.Controllers.Combat;
 using Kingmaker.EntitySystem.Entities;
+using Kingmaker.Enums;
 using Kingmaker.Items;
 using Kingmaker.UnitLogic;
+using Kingmaker.UnitLogic.Parts;
 using TurnBased.Controllers;
 
 namespace HitChanceOverlay;
@@ -37,12 +39,17 @@ internal static class FlankingPredictor {
             return null; // mirrors IsFlanked: turn-based flanking needs the target in combat
         }
 
-        var engagers = new HashSet<UnitEntityData>(target.CombatState.EngagedBy) { attacker };
+        // The attacker only engages if it threatens the target once there (UnitCombatEngagementController.TickUnit): a
+        // touch spell or a weapon without threat (unarmed strike without Improved Unarmed Strike) doesn't count on its own.
+        var engagers = new HashSet<UnitEntityData>(target.CombatState.EngagedBy);
+        if (WillEngage(attacker, attacker, target, weapon)) {
+            engagers.Add(attacker);
+        }
 
         // Mount + rider: they stand on the same spot, so check whether the partner's own reach covers the target from where
         // the attacker will stand (no farther than the attacking weapon's reach, or where it already is if that's closer).
         var partner = attacker.GetSaddledUnit() ?? attacker.GetRider();
-        if (partner != null && !engagers.Contains(partner) && PartnerWillEngage(attacker, partner, target, weapon)) {
+        if (partner != null && !engagers.Contains(partner) && WillEngage(attacker, partner, target, weapon)) {
             engagers.Add(partner);
         }
         return engagers.Count > 1 ? engagers : null;
@@ -94,12 +101,15 @@ internal static class FlankingPredictor {
         }
     }
 
-    private static bool PartnerWillEngage(UnitEntityData attacker, UnitEntityData partner, UnitEntityData target, ItemEntityWeapon weapon) {
-        if (partner.Descriptor.State.IsDead || !partner.Descriptor.State.CanAct || !partner.IsEnemy(target)) {
+    // Whether <paramref name="unit"/> (the attacker, or its mount or rider standing on the same spot) will engage the target
+    // once the attacker is in reach: it can act, threatens with something whose threat range covers the target, and can
+    // see it (UnitEngagementExtension.IsEngage: no engagement through total concealment).
+    private static bool WillEngage(UnitEntityData attacker, UnitEntityData unit, UnitEntityData target, ItemEntityWeapon weapon) {
+        if (unit.Descriptor.State.IsDead || !unit.Descriptor.State.CanAct || !unit.IsEnemy(target)) {
             return false;
         }
-        var hand = partner.GetThreatHand();
-        float? threatRange = hand != null ? partner.GetThreatRange(hand) : null;
+        var hand = unit.GetThreatHand();
+        float? threatRange = hand != null ? unit.GetThreatRange(hand) : null;
         if (!threatRange.HasValue) {
             return false;
         }
@@ -107,6 +117,7 @@ internal static class FlankingPredictor {
         // Mirrors UnitHelper.IsAttackOfOpportunityReach (strict <), using the predicted distance. The approach ends a little
         // inside the attacker's reach, so allow a small margin; otherwise equal reaches would compare as "not engaged".
         const float ApproachMargin = 0.1f;
-        return attackDistance - ApproachMargin < partner.Corpulence + target.Corpulence + threatRange.Value;
+        return attackDistance - ApproachMargin < unit.Corpulence + target.Corpulence + threatRange.Value
+               && UnitPartConcealment.Calculate(unit, target) != Concealment.Total;
     }
 }

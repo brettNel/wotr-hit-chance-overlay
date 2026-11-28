@@ -21,13 +21,14 @@ namespace HitChanceOverlay;
 /// Nothing is rolled, logged, or reported as "failed".
 /// </summary>
 internal static class RulePreview {
-    internal readonly record struct SaveNumbers(int Bonus, int DC, bool AutoPass, int SuccessBonus, bool Precise);
+    internal readonly record struct SaveNumbers(int Bonus, int DC, bool AutoPass, int SuccessBonus, bool Precise, D20Rerolls.Roll D20 = null);
 
-    internal readonly record struct SpellResistanceNumbers(int Penetration, bool Precise);
+    internal readonly record struct SpellResistanceNumbers(int Penetration, bool Precise, D20Rerolls.Roll D20 = null);
 
-    public static SaveNumbers SavingThrow(MechanicsContext context, UnitEntityData target, SavingThrowType type, int dc) {
+    /// <param name="firstRoll">False for a further save in the same spell: effects that end after one roll are used up.</param>
+    public static SaveNumbers SavingThrow(MechanicsContext context, UnitEntityData target, SavingThrowType type, int dc, bool firstRoll = true) {
         try {
-            return PreciseSavingThrow(context, target, type, dc);
+            return PreciseSavingThrow(context, target, type, dc, firstRoll);
         } catch (Exception e) {
             Overlay.LogOnce("Precise saving throw preview failed, using plain stat: " + e);
         }
@@ -41,7 +42,7 @@ internal static class RulePreview {
             var evt = new RuleSpellResistanceCheck(context, target) { Reason = context };
             RunAboutToTrigger(evt, context, target);
             int extra = evt.m_AdditionalSpellPenetration != null ? (int)evt.m_AdditionalSpellPenetration : 0;
-            return new SpellResistanceNumbers(casterLevel + extra, true);
+            return new SpellResistanceNumbers(casterLevel + extra, true, D20Rerolls.For(evt.Initiator, evt, firstRoll: true));
         } catch (Exception e) {
             Overlay.LogOnce("Precise spell resistance preview failed, using caster level: " + e);
         }
@@ -83,7 +84,7 @@ internal static class RulePreview {
         return true;
     }
 
-    private static SaveNumbers PreciseSavingThrow(MechanicsContext context, UnitEntityData target, SavingThrowType type, int dc) {
+    private static SaveNumbers PreciseSavingThrow(MechanicsContext context, UnitEntityData target, SavingThrowType type, int dc, bool firstRoll) {
         var evt = new RuleSavingThrow(target, type, dc) { Reason = context };
         try {
             RunAboutToTriggerNoCleanup(evt, context, target);
@@ -97,11 +98,20 @@ internal static class RulePreview {
                     stat = replacement;
                 }
             }
+            // The die and what its roll adds (Fortune, Misfortune, Blessing of Luck and Resolve's +4), as RollD20 does first.
+            var d20 = D20Rerolls.For(target, evt, firstRoll, evt.D20);
+            D20Rerolls.ApplySaveBonuses(d20, evt, stat, conditional: false);
             int bonus;
             using (stat.GetTemporaryModifiersScope(evt.AllBonuses)) {
                 bonus = stat.ModifiedValue;
             }
-            return new SaveNumbers(bonus, evt.DifficultyClass, evt.AutoPass, evt.SuccessBonusSource != null ? evt.SuccessBonus : 0, true);
+            if (d20.SaveBonuses.Any(b => b.Conditional)) {
+                D20Rerolls.ApplySaveBonuses(d20, evt, stat, conditional: true);
+                using (stat.GetTemporaryModifiersScope(evt.AllBonuses)) {
+                    d20.ConditionalBonus = stat.ModifiedValue - bonus;
+                }
+            }
+            return new SaveNumbers(bonus, evt.DifficultyClass, evt.AutoPass, evt.SuccessBonusSource != null ? evt.SuccessBonus : 0, true, d20);
         } finally {
             evt.OnDidTrigger();
         }

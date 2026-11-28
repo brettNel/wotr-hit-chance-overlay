@@ -23,10 +23,9 @@ internal sealed class HitDicePool {
     public AbilitySharedValue Type;
     public string Dice;
     private int m_Offset;
-    private Dictionary<int, long> m_Counts;
-    private long m_Total;
+    private Dictionary<int, double> m_Chances;
 
-    public int Max => m_Counts.Keys.Max();
+    public int Max => m_Chances.Keys.Max();
 
     /// <summary>The dice-rolled HD pool this spell checks creatures against, or null.</summary>
     public static HitDicePool Find(BlueprintAbility blueprint, BlueprintAbility payload, MechanicsContext context) {
@@ -46,31 +45,11 @@ internal sealed class HitDicePool {
                 return null; // no dice: a fixed pool, already exact
             }
             int bonus = calc.Value.BonusValue?.Calculate(context) ?? 0;
-            // Distribution of count dice with `sides` faces (exact counts by convolution), then as the game computes it:
-            // (int)((sum + bonus) * Modifier).
-            var sums = new Dictionary<int, long> { [0] = 1 };
-            for (int d = 0; d < count; d++) {
-                var next = new Dictionary<int, long>();
-                foreach (var kv in sums) {
-                    for (int face = 1; face <= sides; face++) {
-                        next.TryGetValue(kv.Key + face, out long n);
-                        next[kv.Key + face] = n + kv.Value;
-                    }
-                }
-                sums = next;
-            }
-            var counts = new Dictionary<int, long>();
-            foreach (var kv in sums) {
-                int value = (int)((kv.Key + bonus) * calc.Modifier);
-                counts.TryGetValue(value, out long n);
-                counts[value] = n + kv.Value;
-            }
             return new HitDicePool {
                 Type = calc.ValueType,
                 Dice = $"{count}d{sides}" + (bonus != 0 ? $"{bonus:+#;-#}" : ""),
                 m_Offset = match.HitDice,
-                m_Counts = counts,
-                m_Total = counts.Values.Sum(),
+                m_Chances = DiceStats.Distribution(calc.Value, context, calc.Modifier),
             };
         }
         return null;
@@ -79,8 +58,7 @@ internal sealed class HitDicePool {
     /// <summary>Exact chance the rolled pool covers this creature (ContextConditionHitDice: level &lt;= HitDice + pool).</summary>
     public double CoverChance(UnitEntityData target) {
         int needed = target.Descriptor.Progression.CharacterLevel - m_Offset;
-        long covering = m_Counts.Where(kv => kv.Key >= needed).Sum(kv => kv.Value);
-        return (double)covering / m_Total;
+        return m_Chances.Where(kv => kv.Key >= needed).Sum(kv => kv.Value);
     }
 
     private static IEnumerable<Element> Elements(BlueprintScriptableObject blueprint) =>

@@ -157,7 +157,7 @@ internal static class PendingToggles {
 
     internal static int BuffAttackBonus(UnitEntityData attacker, BlueprintBuff buff, MechanicsContext parent, ItemEntityWeapon weapon) {
         var context = parent.CloneFor(buff, attacker.Descriptor);
-        context.Recalculate();
+        DiceStats.Recalculate(context);
 
         int bonus = 0;
         foreach (var component in buff.ComponentsArray) {

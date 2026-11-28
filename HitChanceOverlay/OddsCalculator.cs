@@ -196,8 +196,8 @@ internal static class OddsCalculator {
         var context = ability.CreateExecutionContext(new TargetWrapper(target), abilityParams);
         try {
             // Mirrors AbilityExecutionProcess.PrepareCast: ranks and shared values (e.g. Sleep's "4 HD") are filled in
-            // before the spell's actions and conditions run. Only touches this throwaway context.
-            context.Recalculate();
+            // before the spell's actions and conditions run, without rolling the dice. Only touches this throwaway context.
+            DiceStats.Recalculate(context);
         } catch (Exception e) {
             Overlay.LogOnce($"Context recalculation failed for {payload.name}: {e.Message}");
         }
@@ -321,10 +321,11 @@ internal static class OddsCalculator {
             if (sr > 0) {
                 var penetration = RulePreview.SpellPenetration(context, target);
                 // Mirrors RuleSpellResistanceCheck.IsSpellResisted: resisted when SR > penetration + d20 (no auto 1/20).
-                int chance = D20Percent(d => penetration.Penetration + d >= sr);
+                Func<int, bool> beatsSR = d => penetration.Penetration + d >= sr;
+                int chance = penetration.D20 != null ? (int)Math.Round(penetration.D20.Percent(beatsSR)) : D20Percent(beatsSR);
                 p.Add($"{chance}% to beat SR", ToneFor(chance));
                 string note = penetration.Precise ? "" : " (spell penetration feats not included)";
-                p.Add($"   {FormatBonus(penetration.Penetration)} vs SR {sr}{note}", Tone.Dim);
+                p.Add($"   {FormatBonus(penetration.Penetration)} vs SR {sr}{D20Suffix(penetration.D20)}{note}", Tone.Dim);
                 chances.Add(chance);
                 landsChance *= chance / 100.0;
             }
@@ -337,13 +338,11 @@ internal static class OddsCalculator {
         }
         if (saveType != SavingThrowType.Unknown && abilityParams.DC > 0) {
             var save = RulePreview.SavingThrow(context, target, saveType, abilityParams.DC);
-            // Mirrors RuleSavingThrow.IsSuccessRoll (natural 1 fails, natural 20 passes).
-            int passPercent = save.AutoPass ? 100
-                : D20Percent(d => d == 20 || (d > 1 && d + save.Bonus + save.SuccessBonus >= save.DC));
+            int passPercent = save.AutoPass ? 100 : SavePassPercent(save);
             int failPercent = 100 - passPercent;
             p.Add($"{failPercent}% to fail {saveType} save", ToneFor(failPercent));
             string note = save.Precise ? "" : " (situational bonuses not included)";
-            p.Add($"   DC {save.DC} vs {saveType} {FormatBonus(save.Bonus)}{note}", Tone.Dim);
+            p.Add($"   DC {save.DC} vs {saveType} {FormatBonus(save.Bonus)}{D20Suffix(save.D20)}{note}", Tone.Dim);
             chances.Add(failPercent);
             checks.Add($"ST{failPercent}%");
 
@@ -359,9 +358,8 @@ internal static class OddsCalculator {
             foreach (var followUp in more) {
                 int dc = followUp.UseDCFromContextSavingThrow ? save.DC
                     : followUp.HasCustomDC ? followUp.CustomDC.Calculate(context) : abilityParams.DC;
-                var next = RulePreview.SavingThrow(context, target, followUp.Type, dc);
-                int nextPass = next.AutoPass ? 100
-                    : D20Percent(d => d == 20 || (d > 1 && d + next.Bonus + next.SuccessBonus >= next.DC));
+                var next = RulePreview.SavingThrow(context, target, followUp.Type, dc, firstRoll: false);
+                int nextPass = next.AutoPass ? 100 : SavePassPercent(next);
                 int nextFail = 100 - nextPass;
                 bool isFollowUp = effects.FollowUpSaves.Contains(followUp);
                 if (effects.MustPassSaves.Contains(followUp)) {
@@ -414,7 +412,7 @@ internal static class OddsCalculator {
 
     // ---------- attack rolls ----------
 
-    internal readonly record struct AttackOdds(int AttackBonus, int TargetAC, int RollPercent, double MissPercent, int MirrorImages, bool AutoHit, bool TouchAC, string PendingToggles = null, bool DamageImmune = false, string MissNote = null) {
+    internal readonly record struct AttackOdds(int AttackBonus, int TargetAC, double RollPercent, double MissPercent, int MirrorImages, bool AutoHit, bool TouchAC, string PendingToggles = null, bool DamageImmune = false, string MissNote = null, string D20Note = null) {
         // Concealment / miss chance is rolled first, then the d20; a hit then strikes the real target with chance 1/(images+1).
         public int FinalPercent => AutoHit ? 100 : (int)Math.Round(RollPercent * (100 - MissPercent) / 100.0 / (MirrorImages + 1));
     }
@@ -437,6 +435,7 @@ internal static class OddsCalculator {
         bool damageImmune = false;
         bool autoMiss;
         var miss = default(MissChancePreview.Result);
+        D20Rerolls.Roll d20 = null;
         using (flankedOnArrival ? FlankingPredictor.Simulate(target, engagersOnArrival) : null) {
             // Weapon attacks: hand the weapon calculation a stand-in for the attack (never triggered), as RuleAttackWithWeapon
             // does. Enchantments that depend on the target (Bane, "+2 vs evil outsiders", ModifyWeaponStatsConditional) only
@@ -479,6 +478,11 @@ internal static class OddsCalculator {
                 var attackBonusRule = new RuleCalculateAttackBonus(attacker, target, weaponStats, penalty) { TargetIsFlanked = flankedOnArrival, Reason = reason };
                 attackBonusRule.CopyModifiersFrom(attackRoll);
                 attackBonus = Rulebook.Trigger(attackBonusRule);
+                try {
+                    d20 = D20Rerolls.For(attacker, attackRoll, firstAttack);
+                } catch (Exception e) {
+                    Overlay.LogOnce("d20 reroll preview failed: " + e);
+                }
             }
             if (attackWithWeapon != null) {
                 // The weapon stats are calculated now, so build the hit's damage the way the attack will (CreateRuleDealDamage
@@ -508,15 +512,17 @@ internal static class OddsCalculator {
         }
         bool alwaysChance = attacker.State.Features.AlwaysChance;
 
-        // Mirrors RuleAttackRoll.IsSuccessRoll.
-        int rollPercent = autoMiss ? 0 : D20Percent(d => (d > 1 || alwaysChance) && (d == 20 || d + ab >= ac));
+        // Mirrors RuleAttackRoll.IsSuccessRoll, over the d20 as rerolls and overrides leave it.
+        Func<int, bool> success = d => (d > 1 || alwaysChance) && (d == 20 || d + ab >= ac);
+        double rollPercent = autoMiss ? 0 : d20 != null ? d20.Percent(success) : D20Percent(success);
         if (autoMiss) {
             miss = new MissChancePreview.Result(0, "automatic miss");
         }
         // Mirrors the mirror image block in RuleAttackRoll.OnTrigger (UnitPartMirrorImage.TryAbsorbHit).
         int images = attacker.Descriptor.IsImmuneToVisualEffects ? 0 : target.Get<UnitPartMirrorImage>()?.MechanicsImages.Count ?? 0;
         string notes = flankedOnArrival ? (pending.Names == null ? "flanked on arrival" : pending.Names + ", flanked on arrival") : pending.Names;
-        return new AttackOdds(ab, ac, rollPercent, miss.MissPercent, images, false, attackType.IsTouch(), notes, damageImmune, miss.Note);
+        return new AttackOdds(ab, ac, rollPercent, miss.MissPercent, images, false, attackType.IsTouch(), notes, damageImmune, miss.Note,
+            autoMiss ? null : d20?.Note);
     }
 
     private static void AddAttackLines(Prediction p, AttackOdds odds, string label) {
@@ -532,6 +538,9 @@ internal static class OddsCalculator {
         }
         if (odds.MirrorImages > 0) {
             text += $", {odds.MirrorImages} mirror image{(odds.MirrorImages == 1 ? "" : "s")}";
+        }
+        if (odds.D20Note != null) {
+            text += $", {odds.D20Note}";
         }
         if (odds.PendingToggles != null) {
             text += $" (incl. {odds.PendingToggles})";
@@ -599,6 +608,14 @@ internal static class OddsCalculator {
     }
 
     // ---------- helpers ----------
+
+    // Mirrors RuleSavingThrow.IsSuccessRoll (natural 1 fails, natural 20 passes), over the die as rerolls leave it.
+    private static int SavePassPercent(RulePreview.SaveNumbers save) {
+        Func<int, int, bool> passes = (d, extra) => d == 20 || (d > 1 && d + save.Bonus + extra + save.SuccessBonus >= save.DC);
+        return save.D20 != null ? (int)Math.Round(save.D20.Percent(passes)) : D20Percent(d => passes(d, 0));
+    }
+
+    private static string D20Suffix(D20Rerolls.Roll d20) => d20?.Note is string note ? ", " + note : "";
 
     private static int D20Percent(Func<int, bool> success) {
         int count = 0;
