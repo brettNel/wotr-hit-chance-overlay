@@ -9,9 +9,9 @@ act. Select an attack or spell, hover over a creature, and a number appears next
 | **`IMMUNE`** | Nothing the spell does will affect the target |
 | **`HEAL`** | It would heal the target |
 
-The odds come from the game's own rules, so feats, enchantments, buffs, flanking, spell resistance and saves are all
-included. For spells it's the chance that everything goes your way: hit, beat spell resistance, and the target fails
-its save. Built for turn-based mode, and achievements stay enabled.
+The odds come from the game's own rules, so feats, enchantments, buffs, flanking, spell resistance, saves and skill
+checks are all included. For spells it's the chance that everything goes your way: the cast doesn't fail, it hits,
+beats spell resistance, and the target fails its save. Built for turn-based mode, and achievements stay enabled.
 
 ## Installing
 

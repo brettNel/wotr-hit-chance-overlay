@@ -21,6 +21,7 @@ using Kingmaker.Blueprints;
 using Kingmaker.Items;
 using Kingmaker.RuleSystem;
 using Kingmaker.RuleSystem.Rules.Damage;
+using Kingmaker.UnitLogic.Mechanics.Conditions;
 
 namespace HitChanceOverlay;
 
@@ -49,15 +50,24 @@ internal sealed class EffectSummary {
     public bool AreaEffect;                        // the effect comes from an area the spell leaves (Grease, Stinking Cloud, ...)
 
     public int OtherEffects;                       // actions we don't model, but which do something
+    public readonly List<ContextActionCombatManeuver> Maneuvers = new(); // combat maneuvers: their odds are a separate step
     public ItemEntityWeapon AttackWeapon;          // the touch/ray "weapon" the spell is delivered with, if any
+    // Skill checks the harm depends on (Demoralize's Intimidate, Feint's check): each is its own step in the odds.
+    public readonly List<SkillGate> SkillGates = new();
+    // Buffs the caster gives itself with its own skill check, by that check (Vindictive Soliloquy: Persuasion DC 30, then
+    // "if the caster has the buff" the target saves or takes damage).
+    public readonly Dictionary<Kingmaker.Blueprints.Facts.BlueprintUnitFact, SkillGate> CasterCheckBuffs = new();
 
     public bool AnyHarm => HarmBesidesWeaponAttack || MeleeWeaponAttack || RangedWeaponAttack;
 
-    public bool HarmBesidesWeaponAttack => OtherDamage || EnergyDamage.Count > 0 || Buffs > 0 || Kills;
+    public bool HarmBesidesWeaponAttack => OtherDamage || EnergyDamage.Count > 0 || Buffs > 0 || Kills || Maneuvers.Count > 0;
 
     /// <summary>Nothing at all would happen to the target, not even something it's immune to.</summary>
     public bool DoesNothing => !AnyHarm && !Heals && OtherEffects == 0 && ImmuneBuffs.Count == 0 && ImmuneDamage.Count == 0;
 }
+
+/// <summary>A skill check the harm depends on: it must pass (<see cref="OnSuccess"/>) or fail for the harm to happen.</summary>
+internal sealed record SkillGate(string Label, UnitEntityData Roller, StatType Stat, int Dc, int ExtraBonus, bool OnSuccess);
 
 /// <summary>
 /// Walks an ability's action tree (AbilityEffectRunAction.Actions) the way the game would run it, but only
@@ -90,6 +100,12 @@ internal static class EffectAnalyzer {
                 continue;
             }
             switch (action) {
+                case Conditional conditional when CasterCheckGate(conditional, summary) is SkillGate gate:
+                    // "If the caster has the buff its own skill check gives": the harm happens when that check passes.
+                    summary.SkillGates.Add(gate);
+                    Walk(conditional.IfTrue, summary, target, depth + 1, afterFailedSave);
+                    break;
+
                 case Conditional conditional:
                     bool? result = TryCheck(conditional.ConditionsChecker);
                     if (result == null) {
@@ -198,6 +214,26 @@ internal static class EffectAnalyzer {
                     WalkArea(spawn.AreaEffect, summary, target, depth + 1);
                     break;
 
+                case ContextActionCombatManeuver maneuver:
+                    // The maneuver itself trips, disarms, pushes or blinds (RuleCombatManeuver.ApplyManeuver); OnSuccess is only
+                    // what comes on top, and is often empty. Whether it works is its own step (ManeuverOdds).
+                    summary.Maneuvers.Add(maneuver);
+                    Walk(maneuver.OnSuccess, summary, target, depth + 1, afterFailedSave);
+                    break;
+
+                case Demoralize demoralize:
+                    WalkDemoralize(demoralize, summary, target);
+                    break;
+
+                case ContextActionSkillCheck check when check.Stat.ToSavingThrowType() == SavingThrowType.Unknown:
+                    WalkSkillCheck(check, summary, target, depth, afterFailedSave);
+                    break;
+
+                case ContextActionOnContextCaster onCaster:
+                    NoteCasterChecks(onCaster, summary);
+                    summary.OtherEffects++; // acts on the caster: not harm, but the ability still does something
+                    break;
+
                 default:
                     // Unknown action types: follow any nested action lists (randomizers, "on targets around", ...),
                     // except ones that obviously act on the caster or cast a different spell.
@@ -218,6 +254,127 @@ internal static class EffectAnalyzer {
                     break;
             }
         }
+    }
+
+    /// <summary>
+    /// Demoralize (Intimidate, Dazzling Display, Shatter Confidence, ...): the caster's Intimidate check against
+    /// 10 + the target's level + its Wisdom bonus; on success the target is shaken (or worse).
+    /// </summary>
+    private static void WalkDemoralize(Demoralize demoralize, EffectSummary summary, UnitEntityData target) {
+        var context = ContextData<MechanicsContext.Data>.Current?.Context;
+        var caster = context?.MaybeCaster;
+        var buff = demoralize.Buff;
+        if (caster == null || buff == null) {
+            summary.OtherEffects++;
+            return;
+        }
+        bool immune;
+        try {
+            immune = BuffImmunity.IsImmune(target, buff, context);
+        } catch (Exception e) {
+            Overlay.LogOnce($"Buff immunity check failed for {buff.name}: {e}");
+            immune = false;
+        }
+        if (immune) {
+            summary.ImmuneBuffs.Add(string.IsNullOrEmpty(buff.Name) ? buff.name : buff.Name);
+            return;
+        }
+        summary.Buffs++;
+        int dc = 10 + target.Descriptor.Progression.CharacterLevel + target.Stats.Wisdom.Bonus;
+        // Temporary Intimidate modifiers Demoralize adds before the check: its Bonus, and Swordlord's Weapon Prowess with
+        // Dazzling Display (+1 per dueling sword feature).
+        int extra = demoralize.Bonus;
+        if (demoralize.DazzlingDisplay && caster.Descriptor.State.Features.SwordlordWeaponProwess) {
+            foreach (var feature in caster.Descriptor.Progression.Features) {
+                if (feature.Param?.WeaponCategory == Kingmaker.Enums.WeaponCategory.DuelingSword) {
+                    extra++;
+                }
+            }
+        }
+        summary.SkillGates.Add(new SkillGate("Demoralize succeeds", caster, StatType.CheckIntimidate, dc, extra, OnSuccess: true));
+    }
+
+    /// <summary>
+    /// ContextActionSkillCheck (Feint, Arcane Spirit, areas that hold you until you break free): a check by the caster or
+    /// the target against the custom DC or the spell's DC. When the harm is only on one side of it, the check is a step in
+    /// the odds; otherwise something happens either way and both sides are walked as before.
+    /// </summary>
+    private static void WalkSkillCheck(ContextActionSkillCheck check, EffectSummary summary, UnitEntityData target, int depth, bool afterFailedSave) {
+        var context = ContextData<MechanicsContext.Data>.Current?.Context;
+        var roller = check.CheckForCaster ? context?.MaybeCaster : ContextData<MechanicsContext.Data>.Current?.CurrentTarget?.Unit;
+        bool successHarm = Harms(check.Success, summary, target, depth, afterFailedSave);
+        var failures = check.CalculateDCDifference
+            ? new[] { check.FailureDiffMoreOrEqual5Less10, check.FailureDiffMoreOrEqual10 }
+            : new[] { check.Failure };
+        bool failureHarm = failures.Any(f => Harms(f, summary, target, depth, afterFailedSave));
+        int? dc = roller != null && context != null ? SkillCheckDc(check, context) : null;
+        if (dc != null && successHarm != failureHarm && (successHarm || !check.CalculateDCDifference)) {
+            string who = roller == target ? "target" : roller.CharacterName;
+            summary.SkillGates.Add(successHarm
+                ? new SkillGate($"{who} passes {check.Stat} check", roller, check.Stat, dc.Value, 0, OnSuccess: true)
+                : new SkillGate($"{who} fails {check.Stat} check", roller, check.Stat, dc.Value, 0, OnSuccess: false));
+            Walk(successHarm ? check.Success : check.Failure, summary, target, depth + 1, afterFailedSave);
+            return;
+        }
+        Walk(check.Success, summary, target, depth + 1, afterFailedSave);
+        foreach (var failure in check.CalculateDCDifference ? failures : new[] { check.Failure }) {
+            Walk(failure, summary, target, depth + 1, afterFailedSave);
+        }
+    }
+
+    // ContextActionSkillCheck.RunAction: the custom DC or the spell's DC, plus conditional increases whose condition holds.
+    private static int? SkillCheckDc(ContextActionSkillCheck check, MechanicsContext context) {
+        try {
+            int dc = check.UseCustomDC ? check.CustomDC.Calculate(context) : context.Params.DC;
+            foreach (var increase in check.m_ConditionalDCIncrease ?? Array.Empty<ContextActionSkillCheck.ConditionalDCIncrease>()) {
+                if (increase.Condition.Check()) {
+                    dc += increase.Value.Calculate(context);
+                }
+            }
+            return dc;
+        } catch (Exception e) {
+            Overlay.LogOnce($"Skill check DC failed: {e.Message}");
+            return null;
+        }
+    }
+
+    // Whether walking the list would harm the target (walked into a scratch summary).
+    private static bool Harms(ActionList list, EffectSummary summary, UnitEntityData target, int depth, bool afterFailedSave) {
+        var scratch = new EffectSummary { AttackWeapon = summary.AttackWeapon };
+        Walk(list, scratch, target, depth + 1, afterFailedSave);
+        return scratch.AnyHarm;
+    }
+
+    // The caster's own skill check that gives it a buff (inside "on the caster").
+    private static void NoteCasterChecks(ContextActionOnContextCaster onCaster, EffectSummary summary) {
+        var context = ContextData<MechanicsContext.Data>.Current?.Context;
+        var caster = context?.MaybeCaster;
+        if (caster == null || onCaster.Actions?.Actions == null) {
+            return;
+        }
+        foreach (var check in onCaster.Actions.Actions.OfType<ContextActionSkillCheck>()) {
+            if (check.Stat.ToSavingThrowType() != SavingThrowType.Unknown || check.Success?.Actions == null || SkillCheckDc(check, context) is not int dc) {
+                continue;
+            }
+            foreach (var apply in check.Success.Actions.OfType<ContextActionApplyBuff>()) {
+                if (apply.Buff != null) {
+                    summary.CasterCheckBuffs[apply.Buff] = new SkillGate($"{caster.CharacterName} passes {check.Stat} check", caster, check.Stat, dc, 0, OnSuccess: true);
+                }
+            }
+        }
+    }
+
+    // A condition that is only "the caster has buff X", X from the caster's own check above, and the caster doesn't have
+    // it yet: then the true branch happens exactly when that check passes. Only with nothing in the false branch.
+    private static SkillGate CasterCheckGate(Conditional conditional, EffectSummary summary) {
+        if (summary.CasterCheckBuffs.Count == 0 || conditional.IfFalse?.HasActions == true
+            || conditional.ConditionsChecker?.Conditions is not { Length: 1 } conditions
+            || conditions[0] is not ContextConditionCasterHasFact { Not: false } hasFact || hasFact.Fact == null
+            || !summary.CasterCheckBuffs.TryGetValue(hasFact.Fact, out var gate)) {
+            return null;
+        }
+        var caster = ContextData<MechanicsContext.Data>.Current?.Context?.MaybeCaster;
+        return caster != null && !caster.Descriptor.HasFact(hasFact.Fact) ? gate : null;
     }
 
     /// <summary>

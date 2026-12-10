@@ -41,11 +41,24 @@ internal static class MissChancePreview {
             && (concealment != Concealment.Partial || attackMissChance > 20)) {
             return new Result(attackMissChance, $"{attackMissChance}% miss chance");
         }
+        return ConcealmentChance(attacker, target, concealment, attack: true, weapon, weaponAttack);
+    }
+
+    /// <summary>
+    /// A combat maneuver's concealment check (RuleCombatManeuver: RuleConcealmentCheck without the attack flag, so only the
+    /// concealment itself, no attack miss chance).
+    /// </summary>
+    public static Result ForManeuver(UnitEntityData attacker, UnitEntityData target) =>
+        ConcealmentChance(attacker, target, UnitPartConcealment.Calculate(attacker, target), attack: false, null, weaponAttack: false);
+
+    private static Result ConcealmentChance(UnitEntityData attacker, UnitEntityData target, Concealment concealment, bool attack,
+        ItemEntityWeapon weapon, bool weaponAttack) {
         if (concealment == Concealment.None) {
             return new Result(0, null);
         }
-
-        var check = new RuleConcealmentCheck(attacker, target, attack: true);
+        var targetManager = RulebookEventBus.TargetRulebookSubscribers.Get(target);
+        var initiatorManager = RulebookEventBus.InitiatorRulebookSubscribers.Get(attacker);
+        var check = new RuleConcealmentCheck(attacker, target, attack);
         using (RuleScope.StandIn(check))
         using (var disarm = new ArmedAttackBonuses.Disarm()) {
             ArmedAttackBonuses.Run<RulebookTargetEvent, ITargetRulebookSubscriber>(targetManager, check, s_ModifyHandlers, disarm);

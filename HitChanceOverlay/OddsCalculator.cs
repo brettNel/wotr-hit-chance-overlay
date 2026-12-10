@@ -270,6 +270,54 @@ internal static class OddsCalculator {
         double landsChance = 1.0;
         var checks = new List<string>();
 
+        // 0. Use Magic Device: a scroll, wand or other item the caster can only use with it (RuleCastSpell): DC 20, or
+        // 20 + the spell level for a scroll; a failed check and the cast fails.
+        int? umdDc = null;
+        try {
+            umdDc = ability.UseMagicDeviceDC;
+        } catch (Exception e) {
+            Overlay.LogOnce($"Use Magic Device DC failed for {payload.name}: {e.Message}");
+        }
+        if (umdDc is int itemDc && !caster.Blueprint.IsCheater) {
+            try {
+                var itemType = ability.SourceItemUsableBlueprint?.Type;
+                var check = SkillCheckOdds.Calculate(caster, StatType.SkillUseMagicDevice, itemDc, context, setup: r => r.UseMagicDeviceType = itemType);
+                // Without a rank in it the cast just fails, with no check (RuleCastSpell: HasUMDSkill).
+                bool trained = caster.Descriptor.HasUMDSkill;
+                int chance = trained ? (int)Math.Round(check.Percent()) : 0;
+                p.Add($"{chance}% Use Magic Device succeeds", ToneFor(chance));
+                p.Add("   " + (trained ? check.Describe() : "no Use Magic Device ranks"), Tone.Dim);
+                chances.Add(chance);
+                landsChance *= chance / 100.0;
+            } catch (Exception e) {
+                Overlay.LogOnce($"Use Magic Device preview failed for {payload.name}: {e}");
+            }
+        }
+
+        // 0. Counterspell: an enemy nearby with it (the DLC6 Llamolaek) can make the cast fail with a skill check.
+        double notCountered = CounterspellOdds.NotCountered(context, caster, out string counterNote);
+        if (counterNote != null) {
+            int chance = (int)Math.Round(notCountered * 100);
+            p.Add($"{chance}% not counterspelled", ToneFor(chance));
+            p.Add("   " + counterNote, Tone.Dim);
+            chances.Add(chance);
+            landsChance *= notCountered;
+        }
+
+        // 0. Spell failure: Blink, curses, forbidden spells, and arcane spell failure from armor (RuleCastSpell, d100 each).
+        try {
+            double castSucceeds = SpellFailureOdds.CastSucceeds(ability, context, caster, inArea ? null : target, out string failureNote);
+            if (failureNote != null) {
+                int chance = (int)Math.Round(castSucceeds * 100);
+                p.Add($"{chance}% cast doesn't fail", ToneFor(chance));
+                p.Add("   " + failureNote, Tone.Dim);
+                chances.Add(chance);
+                landsChance *= castSucceeds;
+            }
+        } catch (Exception e) {
+            Overlay.LogOnce($"Spell failure preview failed for {payload.name}: {e}");
+        }
+
         // 1. Attack roll (touch / ray / attack-roll projectile)
         if (attackWeapon != null) {
             var approach = PendingToggles.SpellApproach(ability, target);
@@ -312,6 +360,52 @@ internal static class OddsCalculator {
                 }
                 chances.Add(attack.FinalPercent);
                 hitChance = attack.FinalPercent;
+            }
+        }
+
+        // 1c. Combat maneuvers (Trip, Disarm, Bull Rush, Dirty Trick, Sunder Armor): d20 + CMB against CMD.
+        if (effects?.Maneuvers.Count > 0) {
+            var results = new List<(string Name, ManeuverOdds.Result Odds)>();
+            foreach (var maneuver in effects.Maneuvers) {
+                try {
+                    results.Add((ManeuverOdds.Name(maneuver.Type), ManeuverOdds.Calculate(maneuver, context, caster, target)));
+                } catch (Exception e) {
+                    Overlay.LogOnce($"Maneuver preview failed for {payload.name}: {e}");
+                }
+            }
+            // Every maneuver would change nothing, and there's no damage or weapon attack besides: nothing happens.
+            bool otherHarm = effects.OtherDamage || effects.EnergyDamage.Count > 0 || effects.Kills || effects.MeleeWeaponAttack || effects.RangedWeaponAttack;
+            if (results.Count > 0 && results.All(r => r.Odds.ImmuneReason != null) && !otherHarm) {
+                p.Headline = new Line("IMMUNE", Tone.Immune);
+                foreach (var (name, odds) in results) {
+                    p.Add($"{name}: {odds.ImmuneReason}", Tone.Dim);
+                }
+                return p;
+            }
+            foreach (var (name, odds) in results) {
+                if (odds.ImmuneReason != null) {
+                    p.Add($"{name}: {odds.ImmuneReason}", Tone.Bad);
+                    continue;
+                }
+                int chance = (int)Math.Round(odds.Percent);
+                p.Add($"{chance}% {name} succeeds", ToneFor(chance));
+                p.Add($"   {odds.Check} {FormatBonus(odds.Cmb)} vs {(odds.Check == "CMB" ? "CMD" : "DC")} {odds.Cmd}{D20Suffix(odds.D20)}{(odds.Note != null ? ", " + odds.Note : "")}", Tone.Dim);
+                chances.Add(chance);
+            }
+        }
+
+        // 1d. Skill checks the effect depends on (Demoralize's Intimidate, Feint, a check that gives the caster the buff the
+        // effect needs): each must go the right way.
+        foreach (var gate in effects?.SkillGates ?? new List<SkillGate>()) {
+            try {
+                var check = SkillCheckOdds.Calculate(gate.Roller, gate.Stat, gate.Dc, context, gate.ExtraBonus);
+                double pass = check.Percent();
+                int chance = (int)Math.Round(gate.OnSuccess ? pass : 100 - pass);
+                p.Add($"{chance}% {gate.Label}", ToneFor(chance));
+                p.Add("   " + check.Describe(), Tone.Dim);
+                chances.Add(chance);
+            } catch (Exception e) {
+                Overlay.LogOnce($"Skill check preview failed for {payload.name}: {e}");
             }
         }
 
@@ -623,12 +717,27 @@ internal static class OddsCalculator {
         if (save.AutoPass) {
             return 100;
         }
-        double pass = SavePassPercent(save);
+        double pass = WithAthletics(SavePassPercent(save), save, context, target);
         if (IsPersistent(context)) {
             var again = RulePreview.SavingThrow(context, target, type, dc, firstRoll: false);
-            pass *= again.AutoPass ? 1 : SavePassPercent(again) / 100;
+            pass *= again.AutoPass ? 1 : WithAthletics(SavePassPercent(again), again, context, target) / 100;
         }
         return (int)Math.Round(pass);
+    }
+
+    // RuleSavingThrow.OnTrigger: a Trickster with the Athletics tier 2 feature who fails a save gets an Athletics check
+    // against the save's DC + 20; passing it passes the save.
+    private static double WithAthletics(double pass, RulePreview.SaveNumbers save, MechanicsContext context, UnitEntityData target) {
+        if (!target.Descriptor.State.Features.TricksterAthleticsSavingThrows) {
+            return pass;
+        }
+        try {
+            double athletics = SkillCheckOdds.Calculate(target, StatType.SkillAthletics, save.DC + 20, context).Percent();
+            return pass + (100 - pass) * athletics / 100;
+        } catch (Exception e) {
+            Overlay.LogOnce("Trickster Athletics save preview failed: " + e.Message);
+            return pass;
+        }
     }
 
     private static bool IsPersistent(MechanicsContext context) => context != null && context.HasMetamagic(Metamagic.Persistent);
@@ -651,5 +760,5 @@ internal static class OddsCalculator {
     // Green above 70%, yellow 20-70%, red below 20%.
     internal static Tone ToneFor(int percent) => percent > 70 ? Tone.Good : percent >= 20 ? Tone.Okay : Tone.Bad;
 
-    private static string FormatBonus(int value) => value >= 0 ? "+" + value : value.ToString();
+    internal static string FormatBonus(int value) => value >= 0 ? "+" + value : value.ToString();
 }
