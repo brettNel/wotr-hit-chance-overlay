@@ -1,5 +1,7 @@
 using Kingmaker;
 using Kingmaker.EntitySystem.Entities;
+using Kingmaker.TurnBasedMode;
+using Kingmaker.TurnBasedMode.Controllers;
 using Kingmaker.UnitLogic.Abilities;
 using TurnBased.Controllers;
 using UnityEngine;
@@ -101,6 +103,9 @@ internal class Overlay : MonoBehaviour {
         if (ability == null && !actionState.IsAttack()) {
             return Hidden($"{what}: clicking wouldn't attack");
         }
+        if (ability != null && !actionState.IsAttack() && !PredictsAbilityUse(actionState)) {
+            return Hidden($"{what}: clicking wouldn't use it (no action left for it this turn)");
+        }
 
         if (ability != null) {
             var prediction = OddsCalculator.ForAbility(ability, target);
@@ -111,6 +116,12 @@ internal class Overlay : MonoBehaviour {
         }
         return null;
     }
+
+    // The game's own prediction for the click: some action (standard, move, swift, free) will be spent on the ability.
+    private static bool PredictsAbilityUse(ActionsState state) =>
+        IsUsed(state.Standard) || IsUsed(state.Move) || IsUsed(state.Swift) || IsUsed(state.Free) || IsUsed(state.FiveFootStep);
+
+    private static bool IsUsed(CombatAction action) => action.AbilityActivityStatePredicted == CombatAction.ActivityState.WillBeUsed;
 
     // Logs (once per distinct reason) why nothing is shown, so "no overlay" reports can be diagnosed from the log.
     private static Prediction Hidden(string reason) {
