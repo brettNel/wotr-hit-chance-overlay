@@ -90,13 +90,16 @@ internal class Overlay : MonoBehaviour {
             return Hidden($"{what}: {attacker.CharacterName} is not directly controllable");
         }
         // Hide when clicking wouldn't attack/cast this turn. Same checks the game uses for the cursor
-        // (CursorController.SetUnitTBMCursor): out of range, or a weapon click that would only move.
+        // (CursorController.SetUnitTBMCursor): out of range, the action it needs is spent, or a weapon click that wouldn't attack.
         var actionState = attacker.CombatState.TBM.ActionState;
         if (actionState.IsOutOfRange) {
             return Hidden($"{what}: target out of range this turn");
         }
-        if (ability == null && actionState.IsMove() && !actionState.IsAttack()) {
-            return Hidden($"{what}: clicking would only move");
+        if (actionState.Overused) {
+            return Hidden($"{what}: no action left for it this turn");
+        }
+        if (ability == null && !actionState.IsAttack()) {
+            return Hidden($"{what}: clicking wouldn't attack");
         }
 
         if (ability != null) {
