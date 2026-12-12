@@ -62,6 +62,11 @@ internal class Overlay : MonoBehaviour {
         if (attacker == null || !attacker.IsDirectlyControllable || turn.CurrentAbility == null) {
             return null;
         }
+        // An area ability whose cast the game doesn't expect this turn: area mode, but no labels.
+        if (AreaLabels.IsAreaAbility(turn.CurrentAbility) && WhyClickWontAct(attacker, turn.CurrentAbility) is string why) {
+            LogOnce($"Area labels hidden: {turn.CurrentAbility.Blueprint.name}: {why}");
+            return new List<AreaLabels.Label>();
+        }
         return AreaLabels.Compute(attacker, turn.CurrentAbility);
     }
 
@@ -91,20 +96,8 @@ internal class Overlay : MonoBehaviour {
         if (!attacker.IsDirectlyControllable) {
             return Hidden($"{what}: {attacker.CharacterName} is not directly controllable");
         }
-        // Hide when clicking wouldn't attack/cast this turn. Same checks the game uses for the cursor
-        // (CursorController.SetUnitTBMCursor): out of range, the action it needs is spent, or a weapon click that wouldn't attack.
-        var actionState = attacker.CombatState.TBM.ActionState;
-        if (actionState.IsOutOfRange) {
-            return Hidden($"{what}: target out of range this turn");
-        }
-        if (actionState.Overused) {
-            return Hidden($"{what}: no action left for it this turn");
-        }
-        if (ability == null && !actionState.IsAttack()) {
-            return Hidden($"{what}: clicking wouldn't attack");
-        }
-        if (ability != null && !actionState.IsAttack() && !PredictsAbilityUse(actionState)) {
-            return Hidden($"{what}: clicking wouldn't use it (no action left for it this turn)");
+        if (WhyClickWontAct(attacker, ability) is string reason) {
+            return Hidden($"{what}: {reason}");
         }
 
         if (ability != null) {
@@ -113,6 +106,26 @@ internal class Overlay : MonoBehaviour {
         }
         if (attacker != target && attacker.IsEnemy(target)) {
             return OddsCalculator.ForWeapon(attacker, target);
+        }
+        return null;
+    }
+
+    // Why clicking now wouldn't attack/cast this turn, or null when the game expects it to. Same checks the game uses for the
+    // cursor (CursorController.SetUnitTBMCursor): out of range, the action it needs is spent, or no attack / ability use
+    // predicted for the click.
+    private static string WhyClickWontAct(UnitEntityData attacker, AbilityData ability) {
+        var actionState = attacker.CombatState.TBM.ActionState;
+        if (actionState.IsOutOfRange) {
+            return "target out of range this turn";
+        }
+        if (actionState.Overused) {
+            return "no action left for it this turn";
+        }
+        if (ability == null && !actionState.IsAttack()) {
+            return "clicking wouldn't attack";
+        }
+        if (ability != null && !actionState.IsAttack() && !PredictsAbilityUse(actionState)) {
+            return "clicking wouldn't use it (no action left for it this turn)";
         }
         return null;
     }
