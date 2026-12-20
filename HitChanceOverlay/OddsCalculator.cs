@@ -1,4 +1,5 @@
 using Kingmaker.Blueprints;
+using Kingmaker.Blueprints.Classes.Spells;
 using Kingmaker.Blueprints.Items.Weapons;
 using Kingmaker.Blueprints.Root;
 using Kingmaker.EntitySystem.Entities;
@@ -194,6 +195,7 @@ internal static class OddsCalculator {
 
         var abilityParams = ability.CalculateParams();
         var context = ability.CreateExecutionContext(new TargetWrapper(target), abilityParams);
+        ReplaceElementalDescriptor(context, caster);
         try {
             // Mirrors AbilityExecutionProcess.PrepareCast: ranks and shared values (e.g. Sleep's "4 HD") are filled in
             // before the spell's actions and conditions run, without rolling the dice. Only touches this throwaway context.
@@ -671,6 +673,17 @@ internal static class OddsCalculator {
             return false;
         }
         return !payload.IgnoreSpellResistanceForAlly || caster.Group.IsEnemy(target.Group);
+    }
+
+    // Mirrors ChangeSpellElementalDamage.ReplaceDescriptor (Elementalist element toggles), which the game runs on RuleCastSpell:
+    // the spell's elemental descriptor becomes the chosen one, for spell immunity (wood golems), saves and DCs.
+    private static void ReplaceElementalDescriptor(AbilityExecutionContext context, UnitEntityData caster) {
+        var part = caster.Get<UnitPartChangeSpellElementalDamage>();
+        if (part == null || !context.SpellDescriptor.IsElementalDescriptor() || part.ActualSpellDescriptor == SpellDescriptor.None) {
+            return;
+        }
+        context.RemoveSpellDescriptor(SpellDescriptor.Fire | SpellDescriptor.Acid | SpellDescriptor.Cold | SpellDescriptor.Electricity | SpellDescriptor.Sonic);
+        context.AddSpellDescriptor(part.ActualSpellDescriptor);
     }
 
     // Mirrors UnitPartSpellResistance.IsImmune(context). For a sticky touch the game checks the touch delivery ability, so

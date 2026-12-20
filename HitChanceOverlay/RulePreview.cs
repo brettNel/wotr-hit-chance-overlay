@@ -6,6 +6,8 @@ using Kingmaker.RuleSystem;
 using Kingmaker.RuleSystem.Rules;
 using Kingmaker.RuleSystem.Rules.Damage;
 using Kingmaker.UnitLogic.Mechanics;
+using Kingmaker.UnitLogic.FactLogic;
+using Kingmaker.UnitLogic.Mechanics.Components;
 using Kingmaker.UnitLogic.Parts;
 using Kingmaker.Utility;
 
@@ -64,10 +66,14 @@ internal static class RulePreview {
         if (!dealDamage.DamageBundle.Any()) {
             return false;
         }
-        // RulePrepareDamage handlers shape the damage first: ghost touch, "counts as magic" (Ki Strike, Magic Fang-style
+        // RuleDealDamage's own handlers convert the damage type first (Lich's Death of Elements / Consuming Elements, Black Blade).
+        RunSelected(RulebookEventBus.InitiatorRulebookSubscribers.Get(dealDamage.Initiator), dealDamage, s_DealDamageAboutToTrigger, context, dealDamage.Target, didTrigger: false);
+        RunSelected(RulebookEventBus.TargetRulebookSubscribers.Get(dealDamage.Target), dealDamage, s_DealDamageAboutToTrigger, context, dealDamage.Target, didTrigger: false);
+        // RulePrepareDamage handlers shape the damage next: ghost touch, "counts as magic" (Ki Strike, Magic Fang-style
         // buffs), materials, alignments, extra damage dice from enchantments. Its OnTrigger only adds sneak attack dice.
         var prepare = new RulePrepareDamage(dealDamage) { Reason = dealDamage.Reason };
         RunAboutToTrigger(prepare, context, dealDamage.Target);
+        RunSelected(RulebookEventBus.InitiatorRulebookSubscribers.Get(dealDamage.Initiator), prepare, s_PrepareDamageDidTrigger, context, dealDamage.Target, didTrigger: true);
         var evt = new RuleCalculateDamage(dealDamage) { Reason = dealDamage.Reason };
         RunAboutToTrigger(evt, context, dealDamage.Target);
         // Mirrors RuleCalculateDamage.OnTrigger / CalculateDamageValue: easier difficulties soften enemies' declines, and
@@ -114,6 +120,44 @@ internal static class RulePreview {
             return new SaveNumbers(bonus, evt.DifficultyClass, evt.AutoPass, evt.SuccessBonusSource != null ? evt.SuccessBonus : 0, true, d20);
         } finally {
             evt.OnDidTrigger();
+        }
+    }
+
+    // RulePrepareDamage handlers that reshape the damage in OnEventDidTrigger and do nothing else. Elementalist's half-untyped
+    // adds an untyped half there, which energy immunity doesn't stop.
+    private static readonly HashSet<Type> s_PrepareDamageDidTrigger = new() { typeof(ChangeSpellElementalDamageHalfUntyped) };
+
+    // RuleDealDamage handlers that only change the damage type, in OnEventAboutToTrigger (their OnEventDidTrigger is empty).
+    private static readonly HashSet<Type> s_DealDamageAboutToTrigger = new() { typeof(ChangeOutgoingDamageType), typeof(ChangeIncomingDamageType) };
+
+    /// <summary>
+    /// Calls OnEventAboutToTrigger (or OnEventDidTrigger) on the handlers of <typeparamref name="T"/> in <paramref name="manager"/>
+    /// whose type is in <paramref name="allowed"/>.
+    /// </summary>
+    private static void RunSelected<T, TSubscriber>(RulebookSubscriptionManager<TSubscriber> manager, T evt, HashSet<Type> allowed,
+        MechanicsContext context, UnitEntityData target, bool didTrigger) where T : RulebookEvent where TSubscriber : class {
+        if (manager == null || !manager.m_Listeners.TryGetValue(typeof(T), out var list) || list is not RulebookSubscribersList<T> typed) {
+            return;
+        }
+        using (RuleScope.Current(evt))
+        using (context != null ? ContextData<MechanicsContext.Data>.Request().Setup(context, new TargetWrapper(target)) : null) {
+            foreach (var entry in typed.List.ToArray()) {
+                var proxy = entry as ISubscriptionProxy;
+                if ((proxy != null ? proxy.GetSubscriber() : entry) is not IRulebookHandler<T> handler || !allowed.Contains(handler.GetType())) {
+                    continue;
+                }
+                try {
+                    using (proxy?.RequestEventContext()) {
+                        if (didTrigger) {
+                            handler.OnEventDidTrigger(evt);
+                        } else {
+                            handler.OnEventAboutToTrigger(evt);
+                        }
+                    }
+                } catch (Exception e) {
+                    Overlay.LogOnce($"Could not run {handler.GetType().Name}: {e.Message}");
+                }
+            }
         }
     }
 
