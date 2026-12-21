@@ -2,7 +2,7 @@
   "Id": "HitChanceOverlay",
   "DisplayName": "Hit Chance Overlay",
   "Author": "brett",
-  "Version": "0.7.3",
+  "Version": "0.7.4",
   "ManagerVersion": "0.27.11",
   "Requirements": [],
   "AssemblyName": "HitChanceOverlay.dll",

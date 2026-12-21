@@ -1,6 +1,7 @@
 using Kingmaker.Designers.Mechanics.Buffs;
 using Kingmaker.Designers.Mechanics.EquipmentEnchants;
 using Kingmaker.Designers.Mechanics.Facts;
+using Kingmaker.EntitySystem;
 using Kingmaker.EntitySystem.Entities;
 using Kingmaker.PubSubSystem;
 using Kingmaker.RuleSystem;
@@ -77,7 +78,9 @@ internal static class ArmedAttackBonuses {
     /// whose type is in <paramref name="allowed"/>, and queues their OnEventDidTrigger on <paramref name="disarm"/>.
     /// T is the type the handlers subscribe to, which may be a base of the rule (RulebookTargetEvent).
     /// </summary>
-    public static void Run<T, TSubscriber>(RulebookSubscriptionManager<TSubscriber> manager, T evt, HashSet<Type> allowed, Disarm disarm)
+    /// <param name="skipFacts">Facts whose handlers are left out (the attack removes them first).</param>
+    public static void Run<T, TSubscriber>(RulebookSubscriptionManager<TSubscriber> manager, T evt, HashSet<Type> allowed, Disarm disarm,
+        ICollection<EntityFact> skipFacts = null)
         where T : RulebookEvent where TSubscriber : class {
         if (manager == null || !manager.m_Listeners.TryGetValue(typeof(T), out var list) || list is not RulebookSubscribersList<T> typed) {
             return;
@@ -86,7 +89,8 @@ internal static class ArmedAttackBonuses {
             // Like RulebookSubscribersList: an entry is either a proxy (component delegates, called inside its event
             // context) or the handler itself (runtime components such as SetAttackerMissChance.Runtime).
             var proxy = entry as ISubscriptionProxy;
-            if ((proxy != null ? proxy.GetSubscriber() : entry) is not IRulebookHandler<T> handler || !allowed.Contains(handler.GetType())) {
+            if ((proxy != null ? proxy.GetSubscriber() : entry) is not IRulebookHandler<T> handler || !allowed.Contains(handler.GetType())
+                || (skipFacts is { Count: > 0 } && handler is EntityFactComponent component && skipFacts.Contains(component.Fact))) {
                 continue;
             }
             try {

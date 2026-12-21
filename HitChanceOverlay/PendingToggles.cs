@@ -36,9 +36,26 @@ namespace HitChanceOverlay;
 internal static class PendingToggles {
     internal readonly record struct Pending(int AttackBonus, string Names);
 
-    public static Pending AttackBonus(UnitEntityData attacker, UnitEntityData target, ItemEntityWeapon weapon) {
+    /// <param name="preAttack">Buffs the attack's before-attack triggers will apply (PreAttackBuffs): pattern 2 for every source,
+    /// toggles (Power Attack) and feats alike (Furious Focus, a Beautyslasher's bonus against evil).</param>
+    public static Pending AttackBonus(UnitEntityData attacker, UnitEntityData target, ItemEntityWeapon weapon, PreAttackBuffs.Lookahead preAttack = null) {
         int total = 0;
         List<string> names = null;
+        foreach (var applied in preAttack?.Applied ?? new List<PreAttackBuffs.Pending>()) {
+            // A random buff (Druchite invisibility) can't be shown as one number; only sure ones count.
+            if (applied.Owner != attacker || applied.Chance < 1) {
+                continue;
+            }
+            try {
+                int bonus = BuffAttackBonus(attacker, applied.Buff, applied.Parent, weapon, target);
+                if (bonus != 0) {
+                    total += bonus;
+                    (names ??= new()).Add($"{applied.Source.Name} {(bonus > 0 ? "+" : "")}{bonus}");
+                }
+            } catch (Exception e) {
+                Overlay.LogOnce($"Could not preview before-attack buff {applied.Buff.name}: {e}");
+            }
+        }
         try {
             PointBlankApproach(attacker, target, weapon, ref total, ref names);
         } catch (Exception e) {
@@ -128,34 +145,11 @@ internal static class PendingToggles {
             return BuffAttackBonus(attacker, blueprint.Buff, parent, weapon);
         }
 
-        // Pattern 2: started; look for "apply an effect buff before each attack" triggers on its buff.
-        var applied = ability.AppliedBuff;
-        if (applied == null) {
-            return 0;
-        }
-        int bonus = 0;
-        foreach (var trigger in blueprint.Buff.GetComponents<AddInitiatorAttackWithWeaponTrigger>()) {
-            if (!trigger.TriggerBeforeAttack || !trigger.ActionsOnInitiator) {
-                continue;
-            }
-            if (trigger.CheckWeaponRangeType && !trigger.RangeType.IsSuitableWeapon(weapon)) {
-                continue;
-            }
-            foreach (var action in trigger.Action?.Actions ?? Array.Empty<Kingmaker.ElementsSystem.GameAction>()) {
-                if (action is not ContextActionApplyBuff apply || apply.ToCaster || apply.Buff == null) {
-                    continue;
-                }
-                // After the first attack this round the effect buff is already on the unit (and in its stats).
-                if (attacker.Buffs.GetBuff(apply.Buff) != null) {
-                    continue;
-                }
-                bonus += BuffAttackBonus(attacker, apply.Buff, applied.Context, weapon);
-            }
-        }
-        return bonus;
+        // Pattern 2 (started): the before-attack triggers on its buff are previewed with every other source (PreAttackBuffs).
+        return 0;
     }
 
-    internal static int BuffAttackBonus(UnitEntityData attacker, BlueprintBuff buff, MechanicsContext parent, ItemEntityWeapon weapon) {
+    internal static int BuffAttackBonus(UnitEntityData attacker, BlueprintBuff buff, MechanicsContext parent, ItemEntityWeapon weapon, UnitEntityData target = null) {
         var context = parent.CloneFor(buff, attacker.Descriptor);
         DiceStats.Recalculate(context);
 
@@ -187,6 +181,15 @@ internal static class PendingToggles {
                 // Armed by RuleAttackWithWeapon, then added in RuleCalculateAttackBonus (e.g. the charge +2). We preview a normal attack.
                 case AttackOfOpportunityAttackBonus c when c.NotAttackOfOpportunity:
                     bonus += c.Bonus.Calculate(context);
+                    break;
+                // Mirrors AttackBonusConditional.OnEventAboutToTrigger(RuleAttackRoll): the conditions are checked on the target
+                // (or the wielder), the bonus is per rank (a new buff has rank 1).
+                case AttackBonusConditional c when target != null || c.CheckWielder:
+                    using (context.GetDataScope(c.CheckWielder ? attacker : target)) {
+                        if (c.Conditions == null || c.Conditions.Check()) {
+                            bonus += c.Bonus.Calculate(context);
+                        }
+                    }
                     break;
                 case WeaponParametersAttackBonus c:
                     bonus += WeaponParametersBonus(c, attacker, weapon, context);

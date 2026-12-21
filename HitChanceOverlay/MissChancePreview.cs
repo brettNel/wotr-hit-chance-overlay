@@ -24,15 +24,20 @@ internal static class MissChancePreview {
     // Subscribes to RulebookTargetEvent and changes the miss chance of any rule that has one (attack rolls, concealment).
     private static readonly HashSet<Type> s_ModifyHandlers = new() { typeof(ModifyAttackerMissChance) };
 
-    public static Result Calculate(UnitEntityData attacker, UnitEntityData target, RuleAttackRoll attackRoll, ItemEntityWeapon weapon, bool weaponAttack) {
+    /// <param name="preAttack">What the attack does first (PreAttackBuffs): facts it removes from the target take their miss
+    /// chances with them, a buff that stops the target benefiting from concealment removes it.</param>
+    public static Result Calculate(UnitEntityData attacker, UnitEntityData target, RuleAttackRoll attackRoll, ItemEntityWeapon weapon, bool weaponAttack,
+        PreAttackBuffs.Lookahead preAttack = null) {
         var targetManager = RulebookEventBus.TargetRulebookSubscribers.Get(target);
         var initiatorManager = RulebookEventBus.InitiatorRulebookSubscribers.Get(attacker);
-        var concealment = UnitPartConcealment.Calculate(attacker, target, attack: true);
+        var concealment = preAttack != null && PreAttackBuffs.TargetLosesConcealment(preAttack, target) ? Concealment.None
+            : UnitPartConcealment.Calculate(attacker, target, attack: true);
+        var removed = preAttack?.RemovedFacts(target);
 
         int attackMissChance;
         using (var disarm = new ArmedAttackBonuses.Disarm()) {
-            ArmedAttackBonuses.Run(targetManager, attackRoll, s_AttackTargetHandlers, disarm);
-            ArmedAttackBonuses.Run<RulebookTargetEvent, ITargetRulebookSubscriber>(targetManager, attackRoll, s_ModifyHandlers, disarm);
+            ArmedAttackBonuses.Run(targetManager, attackRoll, s_AttackTargetHandlers, disarm, removed);
+            ArmedAttackBonuses.Run<RulebookTargetEvent, ITargetRulebookSubscriber>(targetManager, attackRoll, s_ModifyHandlers, disarm, removed);
             ArmedAttackBonuses.Run(initiatorManager, attackRoll, s_AttackInitiatorHandlers, disarm);
             attackMissChance = attackRoll.missChance.Calculate();
         }

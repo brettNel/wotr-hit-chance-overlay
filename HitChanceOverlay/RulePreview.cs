@@ -62,9 +62,23 @@ internal static class RulePreview {
     /// Mirrors RuleDealDamage up to RuleCalculateDamage's immunity step: true when every part of the damage would be cut to 0
     /// (swarms vs weapons, incorporeal vs mundane weapons, energy immunity, physical immunity, ...). Nothing is rolled.
     /// </summary>
-    public static bool DamageImmunity(RuleDealDamage dealDamage, MechanicsContext context) {
+    /// <param name="pendingTypes">Damage-type changes the attack will put in place first (see PreAttackBuffs).</param>
+    /// <param name="extraDamage">Damage the attack may add that the bundle doesn't have yet (see PreAttackBuffs.ExtraDice).</param>
+    public static bool DamageImmunity(RuleDealDamage dealDamage, MechanicsContext context, List<ChangeOutgoingDamageType> pendingTypes = null,
+        List<BaseDamage> extraDamage = null) {
         if (!dealDamage.DamageBundle.Any()) {
             return false;
+        }
+        foreach (var damage in extraDamage ?? new List<BaseDamage>()) {
+            dealDamage.Add(damage);
+        }
+        foreach (var change in pendingTypes ?? new List<ChangeOutgoingDamageType>()) {
+            // As ChangeOutgoingDamageType.OnEventAboutToTrigger: every part of the damage becomes the new type.
+            var changed = dealDamage.DamageBundle.Select(change.ChangeType).ToList();
+            dealDamage.Remove(_ => true);
+            foreach (var damage in changed) {
+                dealDamage.Add(damage);
+            }
         }
         // RuleDealDamage's own handlers convert the damage type first (Lich's Death of Elements / Consuming Elements, Black Blade).
         RunSelected(RulebookEventBus.InitiatorRulebookSubscribers.Get(dealDamage.Initiator), dealDamage, s_DealDamageAboutToTrigger, context, dealDamage.Target, didTrigger: false);

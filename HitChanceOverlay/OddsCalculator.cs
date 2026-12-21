@@ -530,6 +530,7 @@ internal static class OddsCalculator {
         RuleCalculateAttackBonus attackBonus;
         bool damageImmune = false;
         bool autoMiss;
+        var preAttack = new PreAttackBuffs.Lookahead();
         var miss = default(MissChancePreview.Result);
         D20Rerolls.Roll d20 = null;
         using (flankedOnArrival ? FlankingPredictor.Simulate(target, engagersOnArrival) : null) {
@@ -549,6 +550,14 @@ internal static class OddsCalculator {
             // In the game these rules inherit the attack's reason, which names the weapon (or the spell's context). Handlers
             // read it: brilliant energy only ignores armor when Reason.Item is its weapon.
             RuleReason reason = attackWithWeapon != null ? attackWithWeapon : spellContext;
+            // Buffs the attack itself will apply first (Black Blade energy, Furious Focus, Shatter Defenses, ...).
+            if (attackWithWeapon != null) {
+                try {
+                    preAttack = PreAttackBuffs.For(attacker, attackWithWeapon);
+                } catch (Exception e) {
+                    Overlay.LogOnce("Before-attack buff preview failed: " + e);
+                }
+            }
             var weaponStats = attackWithWeapon?.WeaponStats ?? new RuleCalculateWeaponStats(attacker, weapon);
             // Mirrors RuleAttackRoll.OnTrigger step by step, with the attack roll's armed effects in place.
             var attackRoll = new RuleAttackRoll(attacker, target, weaponStats, penalty);
@@ -566,11 +575,13 @@ internal static class OddsCalculator {
                 }
                 autoMiss = attackRoll.AutoMiss;
                 try {
-                    miss = MissChancePreview.Calculate(attacker, target, attackRoll, weapon, weaponAttack);
+                    miss = MissChancePreview.Calculate(attacker, target, attackRoll, weapon, weaponAttack, preAttack);
                 } catch (Exception e) {
                     Overlay.LogOnce("Miss chance preview failed: " + e);
                 }
-                ac = Rulebook.Trigger(new RuleCalculateAC(attacker, target, attackType) { Reason = reason, ForceFlatFooted = attackRoll.ForceFlatFooted }).Result;
+                bool flatFooted = attackRoll.ForceFlatFooted || PreAttackBuffs.TargetFlatFooted(preAttack, target);
+                ac = Rulebook.Trigger(new RuleCalculateAC(attacker, target, attackType) { Reason = reason, ForceFlatFooted = flatFooted }).Result
+                    - PreAttackBuffs.RemovedAC(preAttack, target);
                 var attackBonusRule = new RuleCalculateAttackBonus(attacker, target, weaponStats, penalty) { TargetIsFlanked = flankedOnArrival, Reason = reason };
                 attackBonusRule.CopyModifiersFrom(attackRoll);
                 attackBonus = Rulebook.Trigger(attackBonusRule);
@@ -584,7 +595,12 @@ internal static class OddsCalculator {
                 // The weapon stats are calculated now, so build the hit's damage the way the attack will (CreateRuleDealDamage
                 // only constructs rules) and check whether the target would take any of it.
                 try {
-                    damageImmune = RulePreview.DamageImmunity(attackWithWeapon.CreateRuleDealDamage(enablePrecisionAndCritical: false), null);
+                    var dealDamage = attackWithWeapon.CreateRuleDealDamage(enablePrecisionAndCritical: false);
+                    // The damage is for a hit: "on hit" extra dice (AdditionalDiceOnAttack) check the attack roll. Only this
+                    // throwaway stand-in roll is marked.
+                    dealDamage.AttackRoll?.SetFake(AttackResult.Hit);
+                    damageImmune = RulePreview.DamageImmunity(dealDamage, null, PreAttackBuffs.DamageTypes(preAttack, attacker),
+                        PreAttackBuffs.ExtraDice(preAttack, attacker, attackWithWeapon));
                 } catch (Exception e) {
                     Overlay.LogOnce("Weapon damage immunity preview failed: " + e);
                 }
@@ -593,7 +609,7 @@ internal static class OddsCalculator {
         int ab = attackBonus.Result;
 
         // Toggles like Fight Defensively only apply their buff once a weapon attack starts; add what they will add.
-        var pending = weaponAttack ? PendingToggles.AttackBonus(attacker, target, weapon) : default;
+        var pending = weaponAttack ? PendingToggles.AttackBonus(attacker, target, weapon, preAttack) : default;
         if (extraBonus != 0) {
             pending = new PendingToggles.Pending(pending.AttackBonus + extraBonus, pending.Names == null ? extraNote : pending.Names + ", " + extraNote);
         }
